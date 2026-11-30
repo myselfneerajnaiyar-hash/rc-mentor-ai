@@ -4,7 +4,25 @@ import { supabaseAdmin } from "@/lib/supabaseAdmin"
 
 export const dynamic = "force-dynamic"
 
-const optionLetter = (index) => index == null ? null : String.fromCharCode(65 + index)
+const optionLetter = (index) => {
+  if (index == null) return null
+  if (!Number.isInteger(index) || index < 0 || index > 25) throw new Error("Invalid option index")
+  return String.fromCharCode(65 + index)
+}
+
+function normalizeCorrectAnswer(value, optionCount) {
+  let index = null
+  if (typeof value === "number" && Number.isInteger(value)) {
+    index = value - 1
+  } else if (typeof value === "string" && /^[1-9]\d*$/.test(value)) {
+    index = Number(value) - 1
+  } else if (typeof value === "string" && /^[A-D]$/i.test(value)) {
+    index = value.toUpperCase().charCodeAt(0) - 65
+  }
+
+  if (!Number.isInteger(index) || index < 0 || index >= optionCount) return null
+  return index
+}
 
 export async function POST(request) {
   let phase = "authentication"
@@ -34,6 +52,18 @@ export async function POST(request) {
       return NextResponse.json({ error: "This challenge's question set is unavailable. Please reload and retry." }, { status: 409 })
     }
 
+    phase = "validate_answer_keys"
+    const correctIndexes = new Map()
+    for (const question of questions) {
+      const optionCount = Array.isArray(question.options) ? question.options.length : 4
+      const correctIndex = normalizeCorrectAnswer(question.correct_answer, optionCount)
+      if (correctIndex === null) {
+        throw Object.assign(new Error("Challenge contains an invalid answer key"), { code: "INVALID_ANSWER_KEY", questionId: question.id })
+      }
+      correctIndexes.set(question.id, correctIndex)
+    }
+
+    phase = "request_validation"
     const answersByQuestion = new Map()
     for (const answer of body.answers) {
       if (!answer || typeof answer.questionId !== "string" || answersByQuestion.has(answer.questionId)) {
@@ -50,7 +80,7 @@ export async function POST(request) {
       return NextResponse.json({ error: "One or more answers are invalid. Please review your selections and retry." }, { status: 400 })
     }
 
-    const correct = questions.reduce((count, question) => count + (answersByQuestion.get(question.id) === Number(question.correct_answer) - 1 ? 1 : 0), 0)
+    const correct = questions.reduce((count, question) => count + (answersByQuestion.get(question.id) === correctIndexes.get(question.id) ? 1 : 0), 0)
     const unanswered = questions.reduce((count, question) => count + (answersByQuestion.get(question.id) === null ? 1 : 0), 0)
     const incorrect = questions.length - correct - unanswered
     const totalTime = Math.max(1, Number(body.timerMinutes) || 8) * 60
@@ -64,7 +94,7 @@ export async function POST(request) {
     phase = "lookup_attempt"
     const { data: existingAttempts, error: existingError } = await supabaseAdmin
       .from("daily_rc_attempts")
-      .select("id,score,accuracy,correct_count,incorrect_count,unanswered_count,composite_score,time_taken")
+      .select("id,score,accuracy,correct_count,incorrect_count,unanswered_count,composite_score,time_taken,completed_at")
       .eq("user_id", userId)
       .eq("daily_rc_set_id", setId)
       .order("completed_at", { ascending: false })
@@ -76,12 +106,34 @@ export async function POST(request) {
       phase = "check_saved_answers"
       const { data: savedAnswers, error: savedAnswersError } = await supabaseAdmin
         .from("daily_rc_question_attempts")
-        .select("question_id")
+        .select("question_id,selected_option")
         .eq("attempt_id", attempt.id)
       if (savedAnswersError) throw savedAnswersError
       const savedQuestionIds = new Set((savedAnswers || []).map((row) => row.question_id))
       if (savedAnswers?.length === questions.length && savedQuestionIds.size === questions.length && questions.every((question) => savedQuestionIds.has(question.id))) {
-        return NextResponse.json({ success: true, attemptId: attempt.id, correct: attempt.correct_count, incorrect: attempt.incorrect_count, unanswered: attempt.unanswered_count, accuracy: attempt.accuracy, score: attempt.score, compositeScore: attempt.composite_score, timeUsed: attempt.time_taken })
+        if (attempt.completed_at) {
+          return NextResponse.json({ success: true, attemptId: attempt.id, correct: attempt.correct_count, incorrect: attempt.incorrect_count, unanswered: attempt.unanswered_count, accuracy: attempt.accuracy, score: attempt.score, compositeScore: attempt.composite_score, timeUsed: attempt.time_taken })
+        }
+
+        const savedIndexes = new Map(savedAnswers.map((answer) => [answer.question_id, typeof answer.selected_option === "string" && /^[A-Z]$/.test(answer.selected_option) ? answer.selected_option.charCodeAt(0) - 65 : null]))
+        const savedCorrect = questions.reduce((count, question) => count + (savedIndexes.get(question.id) === correctIndexes.get(question.id) ? 1 : 0), 0)
+        const savedUnanswered = questions.reduce((count, question) => count + (savedIndexes.get(question.id) === null ? 1 : 0), 0)
+        const savedIncorrect = questions.length - savedCorrect - savedUnanswered
+        const savedAccuracy = savedCorrect + savedIncorrect === 0 ? 0 : Math.round((savedCorrect / (savedCorrect + savedIncorrect)) * 100)
+        const savedScore = savedCorrect * 3 - savedIncorrect
+        phase = "finalize_recovered_attempt"
+        const { error: finalizeError } = await supabaseAdmin.from("daily_rc_attempts").update({
+          score: savedScore,
+          accuracy: savedAccuracy,
+          correct_count: savedCorrect,
+          incorrect_count: savedIncorrect,
+          unanswered_count: savedUnanswered,
+          composite_score: savedScore * 100 + timeLeft,
+          time_taken: timeUsed,
+          completed_at: new Date().toISOString(),
+        }).eq("id", attempt.id).eq("user_id", userId)
+        if (finalizeError) throw finalizeError
+        return NextResponse.json({ success: true, attemptId: attempt.id, correct: savedCorrect, incorrect: savedIncorrect, unanswered: savedUnanswered, accuracy: savedAccuracy, score: savedScore, compositeScore: savedScore * 100 + timeLeft, timeUsed })
       }
     } else {
       phase = "insert_attempt"
@@ -96,14 +148,14 @@ export async function POST(request) {
         composite_score: compositeScore,
         time_taken: timeUsed,
         completed_at: new Date().toISOString(),
-      }).select("id,score,accuracy,correct_count,incorrect_count,unanswered_count,composite_score,time_taken").single()
+      }).select("id,score,accuracy,correct_count,incorrect_count,unanswered_count,composite_score,time_taken,completed_at").single()
       if (error) {
         // The unique (user_id, daily_rc_set_id) constraint makes a concurrent
         // request reuse the winning attempt instead of creating a duplicate.
         if (error.code !== "23505") throw error
         const { data: concurrent, error: concurrentError } = await supabaseAdmin
           .from("daily_rc_attempts")
-          .select("id,score,accuracy,correct_count,incorrect_count,unanswered_count,composite_score,time_taken")
+          .select("id,score,accuracy,correct_count,incorrect_count,unanswered_count,composite_score,time_taken,completed_at")
           .eq("user_id", userId)
           .eq("daily_rc_set_id", setId)
           .order("completed_at", { ascending: false })
@@ -117,7 +169,7 @@ export async function POST(request) {
 
     const rows = questions.map((question) => {
       const selectedIndex = answersByQuestion.get(question.id)
-      const correctIndex = Number(question.correct_answer) - 1
+      const correctIndex = correctIndexes.get(question.id)
       return {
         attempt_id: attempt.id,
         question_id: question.id,
@@ -128,6 +180,17 @@ export async function POST(request) {
         question_type: "unknown",
       }
     })
+
+    // The database trigger sets completed_at during attempt insertion. Clear it
+    // while responses are missing, then set it again only after all rows and
+    // score totals have been persisted. This also reopens legacy zero-row attempts.
+    phase = "mark_attempt_incomplete"
+    const { error: incompleteError } = await supabaseAdmin
+      .from("daily_rc_attempts")
+      .update({ completed_at: null })
+      .eq("id", attempt.id)
+      .eq("user_id", userId)
+    if (incompleteError) throw incompleteError
 
     phase = "replace_incomplete_answers"
     const { error: deleteError } = await supabaseAdmin
@@ -144,7 +207,7 @@ export async function POST(request) {
     phase = "update_attempt_totals"
     const { error: updateError } = await supabaseAdmin
       .from("daily_rc_attempts")
-      .update({ score, accuracy, correct_count: correct, incorrect_count: incorrect, unanswered_count: unanswered, composite_score: compositeScore, time_taken: timeUsed })
+      .update({ score, accuracy, correct_count: correct, incorrect_count: incorrect, unanswered_count: unanswered, composite_score: compositeScore, time_taken: timeUsed, completed_at: new Date().toISOString() })
       .eq("id", attempt.id)
       .eq("user_id", userId)
     if (updateError) throw updateError
@@ -154,9 +217,11 @@ export async function POST(request) {
     console.error("[daily-rc-submit] Submission failed", { phase, dailyRcSetId: setId, message: error?.message, code: error?.code })
     const phaseMessages = {
       load_questions: "The challenge questions could not be loaded for scoring. Your answers remain on this device; reload and retry.",
+      validate_answer_keys: "This challenge has an invalid answer key and could not be submitted safely. Your answers remain on this device; please retry later.",
       lookup_attempt: "Your previous submission could not be checked safely. Your answers remain on this device; retry in a moment.",
       check_saved_answers: "Your saved attempt could not be checked. Your answers remain on this device; retry in a moment.",
       insert_attempt: "Your attempt could not be started. Your answers remain on this device; retry in a moment.",
+      mark_attempt_incomplete: "Your attempt could not be marked incomplete for safe recovery. Your answers remain on this device; retry in a moment.",
       replace_incomplete_answers: "An incomplete prior response could not be repaired yet. Your answers remain on this device; retry in a moment.",
       insert_question_attempts: "The attempt started, but saving all question responses did not finish. Your answers remain on this device; retry to repair it.",
       update_attempt_totals: "Question responses were saved, but the final score update did not finish. Your answers remain on this device; retry to finalize the attempt.",
