@@ -64,10 +64,13 @@ export default function TenantProvider({ children, initialTenantContext = null }
 
   useEffect(() => {
     if (bypassTenantContext) return
-    refreshContext()
+    // Supabase emits INITIAL_SESSION for each subscriber, so use that single
+    // session source instead of racing a separate getSession() refresh.
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {setState(current=>current.user?.id&&current.user.id!==session?.user?.id?{...current,loading:true,user:null,profile:null}:current);refreshContext(session);})
     return () => subscription.unsubscribe()
-  }, [refreshContext, pathname, bypassTenantContext])
+  // Tenant/session context is scoped to the host and signed-in user, not the
+  // current page. Keep the auth listener mounted across ordinary navigation.
+  }, [refreshContext, bypassTenantContext])
 
   useEffect(() => {
     const branding = state.branding || AUCTOR_BRANDING
