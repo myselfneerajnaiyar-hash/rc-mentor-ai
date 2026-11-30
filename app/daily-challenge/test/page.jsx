@@ -63,10 +63,8 @@ function ChallengeAttempt({ selectedChallengeId, firstSessionMission = false }) 
   const [saveError,setSaveError]=useState(null);
   const [submitting,setSubmitting]=useState(false);
   const savingRef=useRef(false);
-  const savedAttemptRef=useRef(null);
   const startedRef = useRef(false);
   const completedRef = useRef(false);
-  const questionAttemptsSavedRef = useRef(false);
   const completionAnalyticsSentRef = useRef(false);
   const mountedRef = useRef(false);
   const abandonedRef = useRef(false);
@@ -87,9 +85,19 @@ function ChallengeAttempt({ selectedChallengeId, firstSessionMission = false }) 
 
   const [answers, setAnswers] =
     useState({});
+  const [draftKey, setDraftKey] = useState(null);
 
   const [timeLeft, setTimeLeft] =
     useState(480);
+
+  useEffect(() => {
+    if (!draftKey || typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(draftKey, JSON.stringify(answers));
+    } catch (error) {
+      console.warn("Daily RC answer draft could not be stored on this device", error);
+    }
+  }, [answers, draftKey]);
 
     const [resultData, setResultData] =
   useState(null);
@@ -169,35 +177,60 @@ const user =
   await supabase.auth.getUser();
 
 if (user.data.user) {
+  const key = `daily-rc-answers:${user.data.user.id}:${rcSet.id}`;
+  setDraftKey(key);
+  let localAnswers = {};
+  try {
+    const storedAnswers = window.localStorage.getItem(key);
+    if (storedAnswers) localAnswers = JSON.parse(storedAnswers);
+  } catch (error) {
+    console.warn("Daily RC answer draft could not be restored", error);
+  }
 
-  const { data: attempt } =
+  const { data: attempt, error: attemptLookupError } =
     await supabase
       .from("daily_rc_attempts")
       .select("id")
-      .eq(
-        "user_id",
-        user.data.user.id
-      )
-      .eq(
-        "daily_rc_set_id",
-        rcSet.id
-      )
+      .eq("user_id", user.data.user.id)
+      .eq("daily_rc_set_id", rcSet.id)
       .maybeSingle();
 
+  if (attemptLookupError) throw attemptLookupError;
+
   if (attempt) {
+    const { data: savedResponses, error: responsesError } = await supabase
+      .from("daily_rc_question_attempts")
+      .select("question_id,selected_option")
+      .eq("attempt_id", attempt.id);
+    if (responsesError) throw responsesError;
+    const savedByQuestion = new Map((savedResponses || []).map((row) => [row.question_id, row.selected_option]));
+    const complete = rcQuestions.length > 0
+      && savedResponses?.length === rcQuestions.length
+      && savedByQuestion.size === rcQuestions.length
+      && rcQuestions.every((question) => savedByQuestion.has(question.id));
 
-    setAlreadyAttempted(true);
-    setExistingAttemptId(attempt.id);
+    if (complete) {
+      setAlreadyAttempted(true);
+      setExistingAttemptId(attempt.id);
+      setLoading(false);
+      return;
+    }
 
-    setLoading(false);
-
-    return;
+    const recoveredAnswers = {};
+    rcQuestions.forEach((question, index) => {
+      const letter = savedByQuestion.get(question.id);
+      const selectedIndex = typeof letter === "string" && /^[A-D]$/.test(letter) ? letter.charCodeAt(0) - 65 : null;
+      const localIndex = Number(localAnswers[index]);
+      if (selectedIndex !== null) recoveredAnswers[index] = selectedIndex;
+      else if (Number.isInteger(localIndex) && localIndex >= 0 && localIndex < (question.options || []).length) recoveredAnswers[index] = localIndex;
+    });
+    setAnswers(recoveredAnswers);
+  } else {
+    setAnswers(localAnswers);
   }
 }
 
-setTimeLeft(
-  (rcSet.timer_minutes || 8) * 60
-);
+setTimeLeft((rcSet.timer_minutes || 8) * 60);
 
       setLoading(false);
     }
@@ -435,112 +468,93 @@ useEffect(() => {
  async function submitTest() {
  if(savingRef.current)return;
  savingRef.current=true;setSubmitting(true);setSaveError(null);
+ let databaseSaved = false;
+ let savedAttempt = null;
+ let savePhase = "authentication";
+ let submissionResponseReceived = false;
  try {
 
-  let correct = 0;
-  let incorrect = 0;
-  let unanswered = 0;
-
-  questions.forEach((q, i) => {
-
-    const selected = answers[i];
-
-    if (selected === undefined) {
-
-      unanswered++;
-      return;
-
-    }
-
-    const correctAnswer =
-      Number(q.correct_answer) - 1;
-
-    if (selected === correctAnswer) {
-
-      correct++;
-
-    } else {
-
-      incorrect++;
-
-    }
-
-  });
-
- const attempted =
-  correct + incorrect;
-
-const totalTime =
-  (challenge.timer_minutes || 8) * 60;
-
-const timeUsed =
-  totalTime - timeLeft;
-
-const accuracy =
-  attempted === 0
-    ? 0
-    : Math.round(
-        (correct / attempted) * 100
-      );
-
-const catScore =
-  (correct * 3) - incorrect;
-
-const compositeScore =
-  (catScore * 100) + timeLeft;
-
-  // Read the persisted session before asking the auth service to validate the
-  // user. A newly created or just-refreshed session can be available locally
-  // while getUser() briefly returns no user; treating that as sign-out loses
-  // an otherwise valid submission.
+  // Keep auth refresh handling here so a freshly created local session can
+  // submit even while the auth service is catching up.
   const { data: sessionData, error: sessionError } = await withTimeout(supabase.auth.getSession());
   if (sessionError) throw sessionError;
-  let authenticatedUser = sessionData?.session?.user || null;
-  if (!authenticatedUser) {
+  let authSession = sessionData?.session || null;
+  let authenticatedUser = authSession?.user || null;
+  if (!authenticatedUser || !authSession?.access_token) {
     const { data: refreshedSession, error: refreshError } = await withTimeout(
-      supabase.auth.refreshSession(sessionData?.session || undefined)
+      supabase.auth.refreshSession(authSession || undefined)
     );
     if (refreshError) throw refreshError;
-    authenticatedUser = refreshedSession?.user || refreshedSession?.session?.user || null;
+    authSession = refreshedSession?.session || authSession;
+    authenticatedUser = authSession?.user || refreshedSession?.user || authenticatedUser;
   }
-  if (!authenticatedUser) throw new Error("Your sign-in session is missing. Please sign in again, then retry to save this attempt.");
+  if (!authenticatedUser || !authSession?.access_token) throw new Error("Your sign-in session is missing. Please sign in again, then retry to save this attempt.");
 
-  const { data: attemptRow, error: attemptError } = savedAttemptRef.current ? {data:savedAttemptRef.current,error:null} :
-  await supabase
-    .from("daily_rc_attempts")
-   .insert({
-  user_id: authenticatedUser.id,
-  daily_rc_set_id: challenge.id,
+  savePhase = "submission";
+  const response = await withTimeout(fetch("/api/daily-rc-submit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${authSession?.access_token || ""}` },
+    body: JSON.stringify({
+      challengeId: challenge.id,
+      timerMinutes: challenge.timer_minutes || 8,
+      timeLeft,
+      answers: questions.map((question, index) => ({ questionId: question.id, selectedIndex: answers[index] ?? null })),
+    }),
+  }));
+  submissionResponseReceived = true;
+  const submission = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(submission.error || "Your answers could not be saved. Please retry.");
+  if (!submission.success || !submission.attemptId) {
+    savePhase = "submission_confirmation";
+    throw new Error("The server response did not confirm the result. Retry to check the same saved attempt.");
+  }
+  databaseSaved = true;
+  savedAttempt = { id: submission.attemptId };
+  const correct = submission.correct;
+  const incorrect = submission.incorrect;
+  const unanswered = submission.unanswered;
+  const accuracy = submission.accuracy;
+  const catScore = submission.score;
+  const compositeScore = submission.compositeScore;
+  const timeUsed = submission.timeUsed;
+  captureLearningEvent("daily_rc_submit_saved", {
+    activity_type: "daily_rc",
+    activity_id: challenge.id,
+    challenge_id: challenge.id,
+    attempt_id: savedAttempt.id,
+    correct,
+    incorrect,
+    unanswered,
+  });
 
-  score: catScore,
+  if (draftKey) {
+    try { window.localStorage.removeItem(draftKey); } catch (error) { console.warn("Daily RC answer draft could not be cleared", error); }
+  }
 
-  accuracy: accuracy,
+  if (!completionAnalyticsSentRef.current) {
+    captureLearningEvent("daily_rc_completed", {
+      activity_type: "daily_rc",
+      activity_id: challenge.id,
+      challenge_id: challenge.id,
+      challenge_title: challenge.title,
+      score: catScore,
+      accuracy,
+      time_used: timeUsed,
+      correct,
+      incorrect,
+    });
+    completeLearningActivity("daily_rc", challenge.id);
+    completionAnalyticsSentRef.current = true;
+  }
 
-  correct_count: correct,
-
-  incorrect_count: incorrect,
-
-  unanswered_count: unanswered,
-
-  composite_score: compositeScore,
-
-  time_taken: timeUsed,
-
-  completed_at: new Date(),
-})
-    .select()
-    .single();
-
-    if(attemptError) throw new Error(attemptError.message || "Your attempt could not save. Retry with your answers preserved.");
-    savedAttemptRef.current=attemptRow;
-    const today =
-  new Date().toISOString().split("T")[0];
+  const today = new Date().toISOString().split("T")[0];
 
 const isHistoricalPractice = Boolean(selectedChallengeId);
 
 if (!isHistoricalPractice) {
-const { data: profile } =
-  await supabase
+try {
+  const { data: profile } =
+  await withTimeout(supabase
     .from("profiles")
     .select(
       "daily_rc_streak,last_rc_attempt_date"
@@ -549,7 +563,7 @@ const { data: profile } =
       "user_id",
       authenticatedUser.id
     )
-    .single();
+    .single());
 
 let newStreak = 1;
 
@@ -590,7 +604,7 @@ if (
   }
 }
 
-await supabase
+  await withTimeout(supabase
   .from("profiles")
   .update({
     daily_rc_streak: newStreak,
@@ -599,103 +613,68 @@ await supabase
   .eq(
     "user_id",
     authenticatedUser.id
-  );
+  ));
+} catch (error) {
+  console.error("[daily-rc-submit] Post-save streak update failed", error);
+  captureLearningEvent("daily_rc_post_save_step_failed", { activity_type: "daily_rc", activity_id: challenge.id, step: "streak" });
 }
-
-
-const questionRows =
-  questions.map((q, index) => {
-
-    const selected =
-      answers[index];
-
-    const correctAnswer =
-      Number(q.correct_answer) - 1;
-
-    return {
-
-      attempt_id: attemptRow.id,
-
-      question_id: q.id,
-
-      selected_option:
-        selected !== undefined
-          ? String.fromCharCode(65 + selected)
-          : null,
-
-      correct_option:
-        String.fromCharCode(
-          64 + Number(q.correct_answer)
-        ),
-
-      is_correct:
-        selected === correctAnswer,
-
-      time_spent: 0,
-
-      question_type:
-        q.question_type || "unknown",
-    };
-  });
-
-  if (!questionAttemptsSavedRef.current) {
-    const { error: questionError } = await supabase
-      .from("daily_rc_question_attempts")
-      .insert(questionRows);
-    if(questionError)throw new Error("Your score is saved. Retry to finish saving your responses; your answers are still here.");
-    questionAttemptsSavedRef.current = true;
-  }
-
-if (!completionAnalyticsSentRef.current) {
-  captureLearningEvent("daily_rc_completed", {
-    activity_type: "daily_rc",
-    activity_id: challenge.id,
-    challenge_id: challenge.id,
-    challenge_title: challenge.title,
-    score: catScore,
-    accuracy: accuracy,
-    time_used: timeUsed,
-    correct: correct,
-    incorrect: incorrect,
-  });
-  completeLearningActivity("daily_rc", challenge.id);
-  completionAnalyticsSentRef.current = true;
 }
 
 if (firstSessionMission) {
-  const { data: sessionData } = await supabase.auth.getSession();
-  const missionResponse = await fetch("/api/first-session", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${sessionData.session?.access_token || ""}` },
-    body: JSON.stringify({ action: "complete_mission" }),
-  });
-  const missionResult = await missionResponse.json().catch(() => ({}));
-  if (!missionResponse.ok) throw new Error(missionResult.error || "Your mission completion could not be recorded. Retry to continue.");
-  captureFirstSessionEvent("daily_rc_mission_completed", missionResult.first_session_attempt_id, {
-    user_id: authenticatedUser.id,
-    attempt_id: missionResult.attempt_id,
-    first_session_attempt_id: missionResult.first_session_attempt_id,
-    set_id: challenge.id,
-    question_count: questions.length,
-    question_ids: questions.map((question) => question.id),
-    score: catScore,
-    accuracy,
-    time_used: timeUsed,
-    day_number: 1,
-  }, `mission-completed:${missionResult.attempt_id}`);
-  setScore(correct);
-  completedRef.current = true;
-  window.__auctorExitAllowed=true;
-  router.replace("/");
-  return;
+  savePhase = "first_session_completion";
+  try {
+    const missionResponse = await withTimeout(fetch("/api/first-session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${authSession?.access_token || ""}` },
+      body: JSON.stringify({ action: "complete_mission" }),
+    }));
+    const missionResult = await missionResponse.json().catch(() => ({}));
+    if (!missionResponse.ok) throw new Error(missionResult.error || "Mission completion could not be recorded.");
+    captureFirstSessionEvent("daily_rc_mission_completed", missionResult.first_session_attempt_id, {
+      user_id: authenticatedUser.id,
+      attempt_id: missionResult.attempt_id,
+      first_session_attempt_id: missionResult.first_session_attempt_id,
+      set_id: challenge.id,
+      question_count: questions.length,
+      question_ids: questions.map((question) => question.id),
+      score: catScore,
+      accuracy,
+      time_used: timeUsed,
+      day_number: 1,
+    }, `mission-completed:${missionResult.attempt_id}`);
+    setScore(correct);
+    completedRef.current = true;
+    window.__auctorExitAllowed=true;
+    router.replace("/");
+    return;
+  } catch (error) {
+    console.error("[daily-rc-submit] Post-save first-session completion failed", error);
+    captureLearningEvent("daily_rc_post_save_step_failed", { activity_type: "daily_rc", activity_id: challenge.id, attempt_id: savedAttempt.id, step: "first_session_completion" });
+  }
 }
 
 setScore(correct);
 completedRef.current = true;
 
 window.__auctorExitAllowed=true;
-router.push(`/daily-challenge/result?attemptId=${encodeURIComponent(attemptRow.id)}`);
- } catch(error){setSaveError(error.message);} finally {savingRef.current=false;setSubmitting(false);}
+router.push(`/daily-challenge/result?attemptId=${encodeURIComponent(savedAttempt.id)}`);
+ } catch(error){
+  if (databaseSaved && savedAttempt?.id) {
+    console.error("[daily-rc-submit] Post-save navigation step failed", { phase: savePhase, message: error?.message });
+    captureLearningEvent("daily_rc_post_save_step_failed", { activity_type: "daily_rc", activity_id: challenge.id, attempt_id: savedAttempt.id, step: savePhase });
+    completedRef.current = true;
+    window.__auctorExitAllowed = true;
+    router.replace(`/daily-challenge/result?attemptId=${encodeURIComponent(savedAttempt.id)}`);
+  } else {
+    const connectionUnconfirmed = savePhase === "submission_confirmation" || (savePhase === "submission" && !submissionResponseReceived);
+    const message = connectionUnconfirmed
+      ? "We couldn't confirm whether the server finished saving. Your answers are still on this device; retry to check. The same attempt will be reused if it already saved."
+      : error?.message || "We couldn't confirm that your answers were saved. Your answers are still on this device; retry to check and finish the attempt.";
+    console.error("[daily-rc-submit] Client submission failed", { phase: savePhase, message });
+    captureLearningEvent(connectionUnconfirmed ? "daily_rc_submit_unconfirmed" : "daily_rc_submit_failed", { activity_type: "daily_rc", activity_id: challenge?.id, phase: savePhase, error_name: error?.name || "Error" });
+    setSaveError(message);
+  }
+ } finally {savingRef.current=false;setSubmitting(false);}
 }
 
   
@@ -1097,7 +1076,7 @@ bg-[#0d1726]
 
                       <button
                         key={index}
-                        disabled={submitting || !!savedAttemptRef.current}
+                        disabled={submitting}
                         aria-pressed={selected}
                         onClick={() =>
                           selectOption(index)
