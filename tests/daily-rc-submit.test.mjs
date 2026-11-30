@@ -103,6 +103,7 @@ function fakeDatabase({ failFirstAnswerInsert = false, conflictOnAttemptInsert =
 
 async function loadRoute(db) {
   const source = await readFile(new URL("../app/api/daily-rc-submit/route.js", import.meta.url), "utf8")
+  const answerKey = await import("../lib/dailyRc/answerKey.js")
   const exports = {}
   const compiled = ts.transpileModule(source, {
     fileName: "daily-rc-submit/route.js",
@@ -117,6 +118,7 @@ async function loadRoute(db) {
       if (name === "next/server") return { NextResponse: { json: (body, options = {}) => ({ body, ...options }) } }
       if (name === "@/lib/tenant/requireCapability") return { requireCapability: async () => ({ ok: true, identity: { user: { id: "student-1" } } }) }
       if (name === "@/lib/supabaseAdmin") return { supabaseAdmin: db.client }
+      if (name === "@/lib/dailyRc/answerKey") return answerKey
       throw new Error(`Unexpected dependency ${name}`)
     },
   })

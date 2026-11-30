@@ -1,28 +1,9 @@
 import { NextResponse } from "next/server"
 import { requireCapability } from "@/lib/tenant/requireCapability"
 import { supabaseAdmin } from "@/lib/supabaseAdmin"
+import { dailyRcOptionLetter, normalizeDailyRcCorrectAnswer } from "@/lib/dailyRc/answerKey"
 
 export const dynamic = "force-dynamic"
-
-const optionLetter = (index) => {
-  if (index == null) return null
-  if (!Number.isInteger(index) || index < 0 || index > 25) throw new Error("Invalid option index")
-  return String.fromCharCode(65 + index)
-}
-
-function normalizeCorrectAnswer(value, optionCount) {
-  let index = null
-  if (typeof value === "number" && Number.isInteger(value)) {
-    index = value - 1
-  } else if (typeof value === "string" && /^[1-9]\d*$/.test(value)) {
-    index = Number(value) - 1
-  } else if (typeof value === "string" && /^[A-D]$/i.test(value)) {
-    index = value.toUpperCase().charCodeAt(0) - 65
-  }
-
-  if (!Number.isInteger(index) || index < 0 || index >= optionCount) return null
-  return index
-}
 
 export async function POST(request) {
   let phase = "authentication"
@@ -56,7 +37,7 @@ export async function POST(request) {
     const correctIndexes = new Map()
     for (const question of questions) {
       const optionCount = Array.isArray(question.options) ? question.options.length : 4
-      const correctIndex = normalizeCorrectAnswer(question.correct_answer, optionCount)
+      const correctIndex = normalizeDailyRcCorrectAnswer(question.correct_answer, optionCount)
       if (correctIndex === null) {
         throw Object.assign(new Error("Challenge contains an invalid answer key"), { code: "INVALID_ANSWER_KEY", questionId: question.id })
       }
@@ -173,8 +154,8 @@ export async function POST(request) {
       return {
         attempt_id: attempt.id,
         question_id: question.id,
-        selected_option: optionLetter(selectedIndex),
-        correct_option: optionLetter(correctIndex),
+        selected_option: dailyRcOptionLetter(selectedIndex),
+        correct_option: dailyRcOptionLetter(correctIndex),
         is_correct: selectedIndex === correctIndex,
         time_spent: 0,
         question_type: "unknown",

@@ -50,6 +50,19 @@ test("2024 A, older B and current attempts retain exact passages, question IDs, 
   assert.ok(db.calls.every(call => !call.filters.some(([key]) => key === "challenge_date")))
 })
 
+test("review validates saved letter keys against letter-form production answer keys", async () => {
+  const rows = fixtures()
+  const currentQuestions = rows.daily_rc_questions.filter(question => question.daily_rc_set_id === "current")
+  currentQuestions[0].correct_answer = "A"
+  currentQuestions[1].correct_answer = "B"
+  const currentResponses = rows.daily_rc_question_attempts.filter(response => response.attempt_id === "attempt-current")
+  currentResponses[0].correct_option = "A"
+  currentResponses[1].correct_option = "B"
+
+  const review = await loadDailyRcReview(database(rows), "owner", "attempt-current")
+  assert.deepEqual(review.responses.map(response => response.correct_option), ["A", "B"])
+})
+
 test("another user's attempt is rejected before fetching any passage or answers", async () => {
   const db = database(fixtures())
   await assert.rejects(loadDailyRcReview(db, "other-user", "attempt-A"), { status: 404 })
@@ -185,10 +198,16 @@ test("submission and all review entry points retain attempt identity", async () 
     assert.equal(result.diagnostics.length, 0)
   }
   const submission = await readFile(new URL("../app/daily-challenge/test/page.jsx", import.meta.url), "utf8")
-  assert.match(submission, /daily_rc_set_id: challenge.id/)
-  assert.match(submission, /attempt_id: attemptRow.id/)
-  assert.match(submission, /question_id: q.id/)
-  assert.match(submission, /result\?attemptId=\$\{encodeURIComponent\(attemptRow.id\)\}/)
+  assert.match(submission, /fetch\("\/api\/daily-rc-submit"/)
+  assert.match(submission, /challengeId: challenge.id/)
+  assert.match(submission, /questionId: question.id, selectedIndex: answers\[index\] \?\? null/)
+  assert.match(submission, /daily_rc_question_attempts/)
+  assert.match(submission, /daily-rc-answers:/)
+  assert.match(submission, /result\?attemptId=\$\{encodeURIComponent\(savedAttempt.id\)\}/)
+  assert.match(submission, /Authorization: `Bearer \$\{authSession\?\.access_token/)
+  assert.match(submission, /if \(databaseSaved && savedAttempt\?\.id\)/)
+  assert.match(submission, /daily_rc_submit_failed/)
+  assert.match(submission, /daily_rc_post_save_step_failed/)
   assert.ok(submission.includes('key={`${selectedChallengeId || "today"}:${firstSessionMission ? "first-session" : "standard"}`}'))
   assert.doesNotMatch(submission, /dailyRCResult/)
 })
